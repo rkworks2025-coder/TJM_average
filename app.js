@@ -17,9 +17,6 @@ const editBtn = document.getElementById('editBtn');
 
 const editView = document.getElementById('edit-view');
 const editStartTime = document.getElementById('editStartTime');
-const editManualCount = document.getElementById('editManualCount');
-const minusCountBtn = document.getElementById('minusCountBtn');
-const plusCountBtn = document.getElementById('plusCountBtn');
 const restHistoryList = document.getElementById('restHistoryList');
 const addRestBtn = document.getElementById('addRestBtn');
 const completeEditBtn = document.getElementById('completeEditBtn');
@@ -27,9 +24,8 @@ const cancelEditBtn = document.getElementById('cancelEditBtn');
 
 // --- 状態管理（State） ---
 let appState = {
-  startTime: null,          
-  manualCountOffset: 0,     // 自動集計値との差分
-  rests: [],                
+  startTime: null,
+  rests: [],
   isResting: false          
 };
 
@@ -66,6 +62,11 @@ function init() {
     } catch (e) {
       console.error("State parse error", e);
     }
+  }
+  // 台数の手動補正は廃止。以前の版で保存された補正値は捨てる
+  if ('manualCountOffset' in appState) {
+    delete appState.manualCountOffset;
+    saveState();
   }
   updateMainUI();
 }
@@ -143,8 +144,8 @@ function updateMainUI() {
   const restMinutes = Math.floor(totalRestMs / (1000 * 60));
   restTimeVal.innerHTML = `${restMinutes}<span class="unit">m</span>`;
 
-  // 現在のトータル台数算出 (表示用)
-  const totalCount = Math.max(0, lastFetchedCount + appState.manualCountOffset);
+  // 現在のトータル台数算出 (表示用)：記録（解錠〜施錠）がある車両の台数そのもの
+  const totalCount = lastFetchedCount;
   countVal.innerHTML = `${totalCount}<span class="unit">台</span>`;
 
   // 平均時間の計算：記録（CSV）がある分だけで算出し、不整合を防ぐ
@@ -161,7 +162,6 @@ startBtn.addEventListener('click', () => {
   if (window.confirm("時刻をリセットして新しく計測を開始しますか？")) {
     appState = {
       startTime: Date.now(),
-      manualCountOffset: 0,
       rests: [],
       isResting: false
     };
@@ -221,20 +221,20 @@ function parseCSVLine(text) {
 const SESSION_GAP_MS = 5 * 60 * 60 * 1000; // 5時間
 
 /**
- * 記録（時刻・作業時間[分]）の配列を、SESSION_GAP_MS 以上の空きで区切って
+ * 記録（解錠・施錠の日時・作業時間[分]）の配列を、SESSION_GAP_MS 以上の空きで区切って
  * 1回分の作業ごとにまとめる（古い順）。
- * 各回の開始時刻は「最初の記録の時刻 − その車両の作業時間」、終了時刻は最後の記録の時刻。
+ * 各回の開始時刻は「最初の車両の解錠時刻」、終了時刻は「最後の車両の施錠時刻」。
  */
 function splitSessions(records) {
-  const sorted = records.slice().sort((a, b) => a.time - b.time);
+  const sorted = records.slice().sort((a, b) => a.unlock - b.unlock);
   const sessions = [];
   let cur = null;
   sorted.forEach(r => {
-    if (!cur || r.time - cur.end >= SESSION_GAP_MS) {
-      cur = { start: r.time - r.duration * 60 * 1000, end: r.time, count: 0, totalDuration: 0 };
+    if (!cur || r.unlock - cur.end >= SESSION_GAP_MS) {
+      cur = { start: r.unlock, end: r.lock, count: 0, totalDuration: 0 };
       sessions.push(cur);
     }
-    cur.end = r.time;
+    if (r.lock > cur.end) cur.end = r.lock;
     cur.count++;
     cur.totalDuration += r.duration;
   });
@@ -254,7 +254,44 @@ function estimateSessionStart(records, nowMs) {
 }
 
 /**
- * スプレッドシート(CSV)から全記録（時刻・作業時間[分]）を読み込む。
+ * "1:05" のような時刻文字列を { h, m } に変換する。読めなければ null。
+ */
+function parseHM(str) {
+  const m = /^\s*(\d{1,2}):(\d{2})/.exec(str || '');
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const mi = parseInt(m[2], 10);
+  if (h > 23 || mi > 59) return null;
+  return { h: h, m: mi };
+}
+
+const HALF_DAY_MS = 12 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 解錠・施錠の時刻（時:分のみ）に日付を付けて日時(ms)にする。
+ * 日付はタイヤ点検の保存時刻(timestamp_iso)の日付を使い、
+ * 0時をまたいで12時間以上ずれる場合は前日・翌日に直す。
+ * 施錠が解錠より前になる場合は、0時をまたいだとして翌日にする。
+ */
+function buildWorkTimes(tsDate, unlockHM, lockHM) {
+  const base = new Date(tsDate.getFullYear(), tsDate.getMonth(), tsDate.getDate());
+  let unlock = new Date(base.getFullYear(), base.getMonth(), base.getDate(), unlockHM.h, unlockHM.m).getTime();
+  const diff = unlock - tsDate.getTime();
+  if (diff > HALF_DAY_MS) unlock -= ONE_DAY_MS;
+  else if (diff < -HALF_DAY_MS) unlock += ONE_DAY_MS;
+
+  const u = new Date(unlock);
+  let lock = new Date(u.getFullYear(), u.getMonth(), u.getDate(), lockHM.h, lockHM.m).getTime();
+  if (lock < unlock) lock += ONE_DAY_MS;
+  return { unlock: unlock, lock: lock };
+}
+
+/**
+ * スプレッドシート(CSV)から全記録を読み込む。
+ * 1台＝1行。数えるのは解錠(S列)・施錠(T列)・作業時間(Y列)がそろった行だけ。
+ * ・解錠も施錠も空の行（タイヤ点検だけ済んで作業中の車両など）は数えない
+ * ・どれかが欠けている／読めない行は records に入れず、anomalies として返す
  */
 async function fetchRecords() {
   const res = await fetch(CSV_URL, { cache: 'no-store' });
@@ -263,6 +300,7 @@ async function fetchRecords() {
 
   const lines = csvText.split(/\r?\n/);
   const records = [];
+  const anomalies = [];
 
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) continue;
@@ -274,27 +312,61 @@ async function fetchRecords() {
     }
 
     const tsStr = cols[0];  
-    const durStr = cols[24]; 
+    const plate = cols[2];
+    const unlockStr = (cols[18] || '').trim();
+    const lockStr = (cols[19] || '').trim();
+    const durStr = (cols[24] || '').trim(); 
 
-    if (!tsStr || !durStr) continue;
+    // 解錠・施錠とも空 = 作業の記録が無い行（作業中の車両など）
+    if (!unlockStr && !lockStr) continue;
 
     // JSTとして厳密にパース
     const rowTime = parseJSTDate(tsStr);
-    if (!rowTime) continue;
-
+    const unlockHM = parseHM(unlockStr);
+    const lockHM = parseHM(lockStr);
     const duration = parseFloat(durStr);
-    if (isNaN(duration)) continue;
 
-    records.push({ time: rowTime.getTime(), duration: duration });
+    const problems = [];
+    if (!rowTime) problems.push('記録時刻(A列)が読めない');
+    if (!unlockHM) problems.push('解錠時刻(S列)が空か読めない');
+    if (!lockHM) problems.push('施錠時刻(T列)が空か読めない');
+    if (isNaN(duration)) problems.push('作業時間(Y列)が空か読めない');
+
+    if (problems.length > 0) {
+      anomalies.push({
+        row: i + 1,
+        plate: plate,
+        time: rowTime ? rowTime.getTime() : null,
+        reason: problems.join('・')
+      });
+      continue;
+    }
+
+    const t = buildWorkTimes(rowTime, unlockHM, lockHM);
+    records.push({ unlock: t.unlock, lock: t.lock, duration: duration });
   }
-  return records;
+  return { records: records, anomalies: anomalies };
 }
 
-calcBtn.addEventListener('click', async () => {
+/**
+ * 記録がおかしい行のうち、対象期間（sinceMs以降。記録時刻が読めない行は常に対象）の
+ * ものがあれば、数えずに飛ばしたことを画面で知らせる。
+ */
+function alertAnomalies(anomalies, sinceMs) {
+  const targets = anomalies.filter(a => a.time === null || a.time >= sinceMs);
+  if (targets.length === 0) return;
+  const lines = targets.map(a => `・${a.row}行目 ${a.plate || ''}：${a.reason}`);
+  alert(`次の行は記録に不備があるため、台数と時間に含めていません。Tirelogシートを確認してください。\n\n${lines.join('\n')}`);
+}
+
+/**
+ * 開始時刻以降に解錠した車両を集計して画面に反映する。
+ */
+async function runCalc() {
   loadingMsg.style.display = 'block';
 
   try {
-    const records = await fetchRecords();
+    const { records, anomalies } = await fetchRecords();
     let count = 0;
     let totalDuration = 0;
 
@@ -307,7 +379,6 @@ calcBtn.addEventListener('click', async () => {
       }
       appState = {
         startTime: estimated,
-        manualCountOffset: 0,
         rests: [],
         isResting: false
       };
@@ -315,8 +386,8 @@ calcBtn.addEventListener('click', async () => {
     }
 
     records.forEach(r => {
-      // 開始時刻（JSTベース）と比較
-      if (r.time >= appState.startTime) {
+      // 開始時刻（JSTベース）と解錠時刻を比較
+      if (r.unlock >= appState.startTime) {
         count++;
         totalDuration += r.duration;
       }
@@ -326,6 +397,9 @@ calcBtn.addEventListener('click', async () => {
     lastFetchedTotalDuration = totalDuration;
     updateMainUI();
 
+    // 開始時刻の1日前以降に記録された行の不備を知らせる
+    alertAnomalies(anomalies, appState.startTime - ONE_DAY_MS);
+
   } catch (err) {
     console.error("Critical Analysis Error: ", err);
     alert(`エラーが発生しました: ${err.message}`);
@@ -333,7 +407,9 @@ calcBtn.addEventListener('click', async () => {
   } finally {
     loadingMsg.style.display = 'none';
   }
-});
+}
+
+calcBtn.addEventListener('click', runCalc);
 
 
 // --- 編集画面のロジック ---
@@ -342,10 +418,6 @@ function openEditView() {
   editView.classList.remove('hidden');
 
   editStartTime.value = formatForDateTimeInput(appState.startTime);
-  
-  // 現在のトータル台数を計算して表示
-  const currentTotal = Math.max(0, lastFetchedCount + appState.manualCountOffset);
-  editManualCount.value = currentTotal;
 
   renderRestHistoryEdit();
 }
@@ -401,15 +473,6 @@ editBtn.addEventListener('click', () => {
   openEditView();
 });
 
-// 手動台数の増減 (画面上はトータル台数を直接操作)
-minusCountBtn.addEventListener('click', () => {
-  const currentVal = parseInt(editManualCount.value || 0);
-  if (currentVal > 0) editManualCount.value = currentVal - 1;
-});
-plusCountBtn.addEventListener('click', () => {
-  editManualCount.value = parseInt(editManualCount.value || 0) + 1;
-});
-
 addRestBtn.addEventListener('click', () => {
   appState.rests.push({ start: Date.now(), end: Date.now() + (1000 * 60 * 10) }); 
   renderRestHistoryEdit();
@@ -430,10 +493,6 @@ completeEditBtn.addEventListener('click', () => {
   if (editStartTime.value) {
     appState.startTime = new Date(editStartTime.value).getTime();
   }
-
-  // 入力されたトータル台数から自動集計分を引き、差分(オフセット)として保存
-  const targetTotal = parseInt(editManualCount.value || 0);
-  appState.manualCountOffset = targetTotal - lastFetchedCount;
 
   const restFields = document.querySelectorAll('.rest-edit-field');
   const newRests = [];
@@ -457,9 +516,12 @@ completeEditBtn.addEventListener('click', () => {
 
   saveState();
   updateMainUI();
-  
+
   editView.classList.add('hidden');
   mainView.classList.remove('hidden');
+
+  // 開始時刻を直した場合に備え、新しい開始時刻でその場で数え直す
+  runCalc();
 });
 
 // --- 過去の作業実績画面 ---
@@ -534,7 +596,7 @@ historyBtn.addEventListener('click', async () => {
   histLoadingMsg.style.display = 'block';
 
   try {
-    const records = await fetchRecords();
+    const { records, anomalies } = await fetchRecords();
     const now = Date.now();
     const sessions = splitSessions(records);
     // 作業中の今回（最新の記録から SESSION_GAP_MS 未満）は除外し、終わった回だけを対象にする
@@ -544,6 +606,7 @@ historyBtn.addEventListener('click', async () => {
     const since = now - HISTORY_DAYS * 24 * 60 * 60 * 1000;
     historySessions = sessions.filter(ses => ses.end >= since).reverse();
     renderHistory();
+    alertAnomalies(anomalies, since);
   } catch (err) {
     console.error("History Load Error: ", err);
     alert(`エラーが発生しました: ${err.message}`);
